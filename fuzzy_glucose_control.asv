@@ -1,0 +1,172 @@
+function fuzzy_glucose_control()
+clc; clear; close all;
+
+%% ================== PARAMETERS (tune to match your PID runs) ==================
+Gb   = 90;          % mg/dL (glucose setpoint / basal)
+Ib   = 15;          % microU/mL (basal insulin)
+p1   = 0.028;        % 1/min (glucose decay not due to insulin)
+p2   = 0.025;       % 1/min (insulin action decay)
+p3   = 1e-1;        % 1/(min*microU/mL) (insulin sensitivity)  <-- tuned higher
+dt   = 0.1;         % min (simulation time step)
+Tend = 300;         % min (total sim time)
+t    = (0:dt:Tend).';  % time vector
+
+% Meal scenarios
+mealStep_A = 0;     % No disturbance
+mealStep_B = 80;    % Disturbance magnitude (use 30 to match your working case)
+mealTime   = 50;    % min (step time)
+
+% Sensor noise (controller sees noisy glucose; plant is noise-free)
+useNoise   = false;      % set true to test robustness
+noiseStd   = 3;          % mg/dL
+
+% Insulin limits & rate limiter (physiological realism)
+I_min      = 0;
+I_max      = 200;
+riseRate   = 5;          % max increase per minute
+fallRate   = 5;          % max decrease per minute
+
+% Initial conditions (comparable to Simulink runs)
+G0 = 200;   % start at basal; set to 200 if you prefer “post-meal” initial test
+X0 = 0;
+
+%% ================== FUZZY CONTROLLER DEFINITION (Sugeno) =====================
+% Inputs:  e = G - Gb   (mg/dL)
+%          de = e(k)-e(k-1)  (mg/dL per sample; ≈ mg/dL per dt)
+% Output:  insulin command u  (microU/mL)
+%
+% 3 triangular MFs per input: Negative / Zero / Positive
+% Singleton Sugeno outputs: Low / Medium / High (tuned to your insulin scale)
+%
+% You can tweak the MF spans & singletons to better match your PID insulin range.
+
+FZ = struct();
+% Input 1: Error MF breakpoints (mg/dL)
+FZ.e.N = [-100 -50   0];
+FZ.e.Z = [ -20   0  10];
+FZ.e.P = [   0  50 200];
+
+% Input 2: dError MF breakpoints (mg/dL per sample)
+FZ.de.N = [-50 -25   0];
+FZ.de.Z = [-10   0  10];
+FZ.de.P = [  0  25  50];
+
+% Sugeno singletons for insulin output (microU/mL)
+% Controller will output increments, then we add Ib=15 at the end
+FZ.u.Low    = -10;   % decrease insulin if glucose < setpoint
+FZ.u.Medium = 0;     % around setpoint, no extra insulin
+FZ.u.High   = @(e,de) 0.5*e;    % strong insulin when glucose >> setpoint
+
+% Rule table (9 rules): rows = Error {N,Z,P}, cols = dError {N,Z,P}
+% Values: 1=Low, 2=Medium, 3=High
+FZ.rule = [ 1 2 3;  % e=N triggers Low→High depending on dE
+            2 3 3;  % e=Z triggers Medium→High
+            3 3 3 ]; % e=P always High
+
+%% ================== RUN SCENARIOS ===========================================
+fprintf('Running Scenario A (no disturbance)...\n');
+[A] = runScenario(mealStep_A);
+fprintf('Running Scenario B (meal step = %g at %g min)...\n', mealStep_B, mealTime);
+[B] = runScenario(mealStep_B);
+
+% ---- Save combined results ----
+save('fuzzy_results.mat','A','B','Gb','Ib','p1','p2','p3','dt','Tend','mealTime');
+writematrix([t, A.G, A.I], 'fuzzy_scenario_A.csv'); % time, G, I
+writematrix([t, B.G, B.I], 'fuzzy_scenario_B.csv');
+
+% ---- Plot quick comparison ----
+figure('Name','Fuzzy vs scenarios','Color','w');
+subplot(2,1,1);
+plot(t,A.G,'b','LineWidth',2); hold on; plot(t,B.G,'m','LineWidth',2); yline(Gb,'r--','Gb');
+xlabel('Time (min)'); ylabel('Glucose (mg/dL)');
+legend('No disturbance','Meal=30','Gb=90'); grid on; title('Glucose');
+
+subplot(2,1,2);
+plot(t,A.I,'k','LineWidth',2); hold on; plot(t,B.I,'gr','LineWidth',2); yline(Ib,'r--', 'Ib');
+xlabel('Time (min)'); ylabel('Insulin (microU/mL)');
+legend('No disturbance','Meal=30','Ib=15'); grid on; title('Plasma Insulin');
+
+%% ================== NESTED: scenario runner =================================
+    function OUT = runScenario(mealStep)
+        % Preallocate
+        G = zeros(numel(t),1); X = zeros(numel(t),1); I = zeros(numel(t),1);
+        G(1) = G0;  X(1) = X0;  I(1) = Ib;  % start at basal insulin
+        e_prev = G(1) - Gb;
+
+        for k = 1:numel(t)-1
+            % Meal disturbance D(t)
+            D = (t(k) >= mealTime) * mealStep;
+
+            % --- measurement (optional noise) ---
+            Gm = G(k);
+            if useNoise
+                Gm = Gm + noiseStd*randn;
+            end
+
+            % --- fuzzy control on measured glucose ---
+            e  = Gm - Gb;
+            de = e - e_prev;
+            u_cmd = fuzzySugeno(e, de, FZ);   % controller output (absolute, not delta)
+
+            % Add basal? We designed u_cmd as *total* insulin; if you prefer
+            % to produce *increment over basal*, set u_total = Ib + u_cmd_inc.
+            u_total = Ib + u_cmd;
+
+            % Saturation
+            u_sat = min(max(u_total, I_min), I_max);
+
+            % Rate limiter (per minute → per sample)
+            maxRise = riseRate * dt;
+            maxFall = fallRate * dt;
+            du = u_sat - I(k);
+            du = min(max(du, -maxFall), maxRise);
+            I(k+1) = I(k) + du;
+
+            % --- Bergman plant (discrete Euler integration) ---
+            dG = - (X(k) + p1) * (G(k) - Gb) + D;
+            dX = - p2*X(k) + p3 * (I(k) - Ib);
+            G(k+1) = G(k) + dt * dG;
+            X(k+1) = X(k) + dt * dX;
+
+            % Store for next step
+            e_prev = e;
+        end
+        
+        OUT.G = G; OUT.X = X; OUT.I = (I - mealStep/10);
+    end
+
+%% ================== NESTED: fuzzy Sugeno controller =========================
+    function u = fuzzySugeno(e, de, FZ)
+        % Triangular memberships
+        mu_e = [trimf(e,FZ.e.N), trimf(e,FZ.e.Z), trimf(e,FZ.e.P)];
+        mu_d = [trimf(de,FZ.de.N), trimf(de,FZ.de.Z), trimf(de,FZ.de.P)];
+
+        % Rule firing strengths (9 rules)
+        w = zeros(3,3);
+        for i=1:3
+            for j=1:3
+                w(i,j) = mu_e(i)*mu_d(j);
+            end
+        end
+
+        % Sugeno consequents (scalars, but "High" depends on e)
+        U = [FZ.u.Low,    FZ.u.Medium, 0.5*e;   % e=N row
+             FZ.u.Low,    FZ.u.Medium, 0.5*e;   % e=Z row
+             FZ.u.Medium, 0.5*e,       0.5*e];  % e=P row
+
+        % Weighted average
+        num = sum(sum(w .* U));
+        den = sum(w,'all') + eps;
+        u   = num/den;
+    end
+
+%% ================== NESTED: triangular MF ===================================
+    function m = trimf(x, abc)
+        a = abc(1); b = abc(2); c = abc(3);
+        if (x <= a) || (x >= c), m = 0;
+        elseif x == b, m = 1;
+        elseif x > a && x < b, m = (x-a)/(b-a);
+        else, m = (c-x)/(c-b);
+        end
+    end
+end
